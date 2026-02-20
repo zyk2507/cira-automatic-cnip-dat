@@ -1,6 +1,8 @@
 name: Build CN GeoIP DAT
 
 on:
+  schedule:
+    - cron: "0 * * * *"   # every hour at minute 00 (UTC)
   workflow_dispatch:
     inputs:
       sources:
