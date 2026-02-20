@@ -1,0 +1,146 @@
+name: Build CN GeoIP DAT
+
+on:
+  workflow_dispatch:
+    inputs:
+      sources:
+        description: "Newline-separated TXT URLs (each contains IPv4 CIDR). If empty, uses default SOURCES in workflow."
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    env:
+      # 默认源（你可以后续继续加，按换行分隔）
+      SOURCES: |
+        https://cira.moedove.com/chinatelecom_global_v4.txt
+        https://cira.moedove.com/chinamobile_global_v4.txt
+        https://cira.moedove.com/chinaunicom_global_v4.txt
+        https://cira.moedove.com/cernet_edu_v4.txt
+      # 输出 dat 文件名（Release 里只会上传这个文件）
+      OUTPUT_DAT_NAME: geoip-cn.dat
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "stable"
+
+      - name: Install geoip CLI
+        run: |
+          set -euo pipefail
+          go install -v github.com/v2fly/geoip@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+          geoip -h
+
+      - name: Prepare sources and merge into one CN file
+        run: |
+          set -euo pipefail
+
+          mkdir -p work dist
+
+          # 如果 workflow_dispatch 传了 inputs.sources，就覆盖默认 SOURCES
+          if [ -n "${{ github.event.inputs.sources }}" ]; then
+            printf "%s\n" "${{ github.event.inputs.sources }}" > work/sources.txt
+          else
+            printf "%s\n" "$SOURCES" > work/sources.txt
+          fi
+
+          # 清理空行 & 注释行
+          sed -i '/^\s*$/d' work/sources.txt
+          sed -i '/^\s*#/d' work/sources.txt
+
+          echo "Sources:"
+          cat work/sources.txt
+
+          # 下载并拼接：所有 CIDR 都归到 cn
+          : > work/cn_merged.txt
+          i=0
+          while IFS= read -r url; do
+            i=$((i+1))
+            echo "Downloading [$i]: $url"
+            curl -fsSL "$url" -o "work/source_${i}.txt"
+
+            # 规整：去掉空行、去掉 CRLF、去掉行首尾空白
+            sed -i 's/\r$//' "work/source_${i}.txt"
+            sed -i 's/^[[:space:]]*//;s/[[:space:]]*$//' "work/source_${i}.txt"
+            sed -i '/^\s*$/d' "work/source_${i}.txt"
+
+            cat "work/source_${i}.txt" >> work/cn_merged.txt
+            echo "" >> work/cn_merged.txt
+          done < work/sources.txt
+
+          # 去重（可选但建议）
+          sort -u work/cn_merged.txt -o work/cn_merged.txt
+
+          echo "Merged CN CIDR lines: $(wc -l < work/cn_merged.txt)"
+
+      - name: Generate config.json
+        run: |
+          set -euo pipefail
+
+          cat > work/config.json << 'JSON'
+          {
+            "input": [
+              {
+                "type": "text",
+                "action": "add",
+                "args": {
+                  "name": "cn",
+                  "uri": "./work/cn_merged.txt",
+                  "onlyIPType": "ipv4"
+                }
+              }
+            ],
+            "output": [
+              {
+                "type": "v2rayGeoIPDat",
+                "action": "output",
+                "args": {
+                  "outputDir": "./dist",
+                  "outputName": "geoip-cn.dat",
+                  "wantedList": ["cn"],
+                  "onlyIPType": "ipv4"
+                }
+              }
+            ]
+          }
+          JSON
+
+          echo "Config:"
+          cat work/config.json
+
+      - name: Build DAT
+        run: |
+          set -euo pipefail
+          geoip -c work/config.json
+          ls -lah dist
+          test -f "dist/${OUTPUT_DAT_NAME}"
+
+      - name: Create version (datetime)
+        id: ver
+        run: |
+          set -euo pipefail
+          # 用 UTC 时间；如果你想用北京时间可改成：TZ=Asia/Shanghai date +%Y%m%d-%H%M%S
+          VERSION="$(date -u +%Y%m%d-%H%M%S)"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Publish Release (DAT only)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: "v${{ steps.ver.outputs.version }}"
+          name: "v${{ steps.ver.outputs.version }}"
+          draft: false
+          prerelease: false
+          files: |
+            dist/${{ env.OUTPUT_DAT_NAME }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
